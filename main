@@ -37,9 +37,14 @@ getgenv().ParryConfig = {
     LimitMaxDistance = false,
     OnlyTargetPlayer = false,
     TargetPlayerName = "",
-    RollOnParryCooldown = false,
-    RollIfBehind = false,
-    AutoRollCancel = false,
+    -- Active rungs after parry, fixed priority: parry > counter > roll > block.
+    -- Parry is always first; the dropdown only chooses which fallbacks follow.
+    DefenseFallback = {Counter = false, Roll = true, Block = true},
+    -- Counter instead of parry when a counter is ready. Separate from the
+    -- dropdown rung, which only covers counter as a fallback.
+    CounterInsteadOfParry = false,
+    AutoDefenseKeyNotify = true,
+    AutoRollCancel = true,
     RollCancelDelay = 0.1,
     RollDelayOffset = 0,
     ReactToFeints = false,
@@ -48,8 +53,6 @@ getgenv().ParryConfig = {
     LoggerMaxDistance = 50,
     Blacklist = {},
     Profiles = {},
-    CounterInsteadOfParry = false,
-    CounterAsFallback = false,
     CounterDelayOffset = -0.1,
     AutoCounterHitboxMultiplier = 0.75,
     LiveHitboxVisualizer = false,
@@ -63,12 +66,14 @@ getgenv().ParryConfig = {
     TrueDodgeEnabled = false,
     TrueDodgeAnimation = false,
     PingCompensationEnabled = false,
-    PingCompensationMultiplier = 1,
+    PingCompensationMode = "Modern",
+    -- Legacy tunables are kept so old configs still load. Modern and
+    -- Experimental ignore them.
+    PingCompensationMultiplier = 0.5,
     PingCompensationMax = 0.5,
     PingCompensationBaseline = 0,
-    PingCompensationMode = "Balanced",
     PingCompensationExtraLead = 0,
-    PingCompensationJitterGuard = 50,
+    PingCompensationJitterGuard = 40,
     LateReactionGrace = 100,
     FrameOverheadCorrection = true,
     GlobalHitboxMultiplier = 1,
@@ -79,7 +84,8 @@ getgenv().ParryConfig = {
     BlockInputPunishableTime = 0.5,
     BlockInputM1 = true,
     BlockInputSkills = true,
-    BlockInputWeaponSkills = true
+    BlockInputWeaponSkills = true,
+    FallbackBlockHold = 0.30
 }
 
 local LoggedAnimations = {}
@@ -137,29 +143,161 @@ end
 -- ==========================================
 local CachedPingMs = 0
 local PingSamples = {}
-local PING_SAMPLE_COUNT = 20
-local PingAvg, PingMedian, PingP75, PingMax, PingJitter = 0, 0, 0, 0, 0
+local PING_SAMPLE_COUNT = 30
+local PingAvg, PingMedian, PingP75, PingMax, PingJitter, PingJitterStable = 0, 0, 0, 0, 0, 0
 local LegacyPingMs = 0
+local LastPingSample = nil
+
+-- The lead actually used by reactions. Raw per-window estimates wobble; this is
+-- smoothed so press timing does not jump between reactions.
+local StableCompMs = nil
+local CompResyncRequested = false
+
+local CompRawMs = 0
+local MAX_LEAD_MS = 250
+
+-- Experimental feedback loop.
+local AutoLeadMs = 0
+local AutoPerfect, AutoParry, AutoMiss = 0, 0, 0
+local LastAttemptAt = nil
 
 local StatsService = game:GetService("Stats")
+local PingSource = nil
+local PingSourceFails = 0
 
-local function ReadPingMs()
-    -- GetNetworkPing() returns seconds and is usually the most responsive source.
-    local ok, pingSec = pcall(function()
+local function IsValidPingMs(ms)
+    return type(ms) == "number" and ms >= 1 and ms < 5000
+end
+
+local function ReadNetworkPingMs()
+    local ok, seconds = pcall(function()
         return LocalPlayer:GetNetworkPing()
     end)
-    if ok and type(pingSec) == "number" and pingSec > 0 then
-        local ms = pingSec * 1000
-        if ms >= 1 and ms < 10000 then return ms end
-    end
-
-    local ok2, pingMs = pcall(function()
-        return StatsService.Network.ServerStatsItem["Data Ping"]:GetValue()
-    end)
-    if ok2 and type(pingMs) == "number" and pingMs >= 1 and pingMs < 10000 then
-        return pingMs
+    if ok and type(seconds) == "number" then
+        -- GetNetworkPing reports one-way latency on this build: it reads about
+        -- half of the Data Ping stat. Convert to round-trip so both sources
+        -- agree and the lead maths is identical either way.
+        local ms = seconds * 2000
+        if IsValidPingMs(ms) then return ms end
     end
     return nil
+end
+
+local function ReadStatsPingMs()
+    local ok, ms = pcall(function()
+        return StatsService.Network.ServerStatsItem["Data Ping"]:GetValue()
+    end)
+    if ok and IsValidPingMs(ms) then return ms end
+    return nil
+end
+
+-- Prefer the Data Ping stat: it is the round-trip number the player sees in
+-- the performance stats, so the readout and the lead always agree. Fall back
+-- to GetNetworkPing (converted to round-trip) only when Stats is unavailable.
+local function ReadPingMs()
+    local stats = ReadStatsPingMs()
+    if stats then
+        PingSource = "stats"
+        PingSourceFails = 0
+        return stats
+    end
+
+    PingSourceFails = PingSourceFails + 1
+    if PingSourceFails < 10 then return nil end
+
+    local net = ReadNetworkPingMs()
+    if net then
+        PingSource = "network"
+        PingSourceFails = 0
+        return net
+    end
+    return nil
+end
+
+local MODE_IDS = {Legacy = true, Modern = true, Experimental = true}
+
+local function GetCompMode()
+    local cfg = getgenv().ParryConfig
+    local mode = cfg and cfg.PingCompensationMode
+    if not MODE_IDS[mode] then mode = "Modern" end
+    return mode
+end
+
+-- Target lead in milliseconds.
+--   Legacy        previous estimator: smoothed ping * strength
+--   Modern        median one-way latency * strength + bounded jitter reserve
+--   Experimental  Modern + a feedback offset from parry outcomes
+-- Strength 0.5 is the calibrated baseline: it leads by one-way latency.
+local function ComputeTargetLeadMs()
+    local cfg = getgenv().ParryConfig
+    if not cfg or not cfg.PingCompensationEnabled then return 0 end
+
+    local mode = GetCompMode()
+    local strength = tonumber(cfg.PingCompensationMultiplier)
+    if strength == nil then strength = 0.5 end
+    if strength < 0 then strength = 0 end
+
+    local target
+
+    if mode == "Legacy" then
+        target = LegacyPingMs * strength
+        if target > 500 then target = 500 end
+    else
+        -- One-way latency. Only the uplink half decides which packet reaches
+        -- the server first, so RTT/2 is the correct base. The slider scales it
+        -- relative to the 0.5 baseline: 0.5 = one-way, 1.0 = full RTT.
+        local oneWay = PingMedian * 0.5
+        local reserve = math.min(math.max(PingJitterStable * 0.25, 0), 12)
+        target = oneWay * (strength / 0.5) + reserve
+        if mode == "Experimental" then
+            target = target + AutoLeadMs
+        end
+    end
+
+    if target < 0 then target = 0 end
+    if target > MAX_LEAD_MS then target = MAX_LEAD_MS end
+    return target
+end
+
+local function UpdateComp()
+    local cfg = getgenv().ParryConfig
+    if not cfg or not cfg.PingCompensationEnabled then
+        StableCompMs = nil
+        CompResyncRequested = false
+        return
+    end
+
+    local target = ComputeTargetLeadMs()
+    CompRawMs = target
+
+    if StableCompMs == nil or CompResyncRequested or (StableCompMs < 1 and target > 5) then
+        StableCompMs = target
+        CompResyncRequested = false
+        return
+    end
+
+    local diff = target - StableCompMs
+    if math.abs(diff) < 1.0 then return end
+
+    -- Slew limited: a ping spike can never jump the lead far enough to pull a
+    -- waiting press in early.
+    local step = diff * 0.2
+    if step > 5 then step = 5 elseif step < -5 then step = -5 end
+    StableCompMs = StableCompMs + step
+    if StableCompMs < 0 then StableCompMs = 0 end
+end
+
+local function RequestPingCompResync()
+    CompResyncRequested = true
+end
+
+local function GetPingCompensation()
+    local cfg = getgenv().ParryConfig
+    if not cfg or not cfg.PingCompensationEnabled then return 0 end
+    if StableCompMs == nil then
+        StableCompMs = ComputeTargetLeadMs()
+    end
+    return StableCompMs / 1000
 end
 
 task.spawn(function()
@@ -179,11 +317,19 @@ task.spawn(function()
             end
             table.sort(sorted)
 
-            PingAvg = sum / #PingSamples
-            PingMedian = sorted[math.max(1, math.ceil(#sorted * 0.5))]
-            PingP75 = sorted[math.max(1, math.ceil(#sorted * 0.75))]
-            PingMax = sorted[#sorted]
+            local count = #sorted
+            PingAvg = sum / count
+            PingMedian = sorted[math.max(1, math.ceil(count * 0.5))]
+            PingP75 = sorted[math.max(1, math.ceil(count * 0.75))]
+            PingMax = sorted[count]
             PingJitter = math.max(0, PingMax - PingMedian)
+
+            -- Typical sample-to-sample movement (not the single worst outlier).
+            if LastPingSample then
+                local delta = math.min(math.abs(ping - LastPingSample), 150)
+                PingJitterStable = (PingJitterStable * 0.85) + (delta * 0.15)
+            end
+            LastPingSample = ping
 
             if LegacyPingMs <= 0 then
                 LegacyPingMs = ping
@@ -191,54 +337,97 @@ task.spawn(function()
                 LegacyPingMs = (LegacyPingMs * 4 + ping) / 5
             end
 
-            CachedPingMs = PingAvg
+            CachedPingMs = PingMedian
+            UpdateComp()
         end
         task.wait(0.2)
     end
 end)
 
-local function GetPingCompensation()
-    local cfg = getgenv().ParryConfig
-    if not cfg or not cfg.PingCompensationEnabled then return 0 end
-
-    local baselineMs = tonumber(cfg.PingCompensationBaseline) or 0
-    if baselineMs < 0 then baselineMs = 0 end
-
-    local mode = cfg.PingCompensationMode
-    if mode ~= "Legacy" and mode ~= "Stable" and mode ~= "Peak" then
-        mode = "Balanced"
-    end
-
-    local effectiveMs
-    if mode == "Legacy" then
-        effectiveMs = LegacyPingMs
-    elseif mode == "Stable" then
-        effectiveMs = PingAvg
-    elseif mode == "Peak" then
-        effectiveMs = PingMax
-    else
-        -- Balanced: robust high percentile plus half of the recent spike gap,
-        -- capped by the jitter guard so one bad sample cannot over-lead.
-        local guard = tonumber(cfg.PingCompensationJitterGuard)
-        if guard == nil then guard = 50 end
-        if guard < 0 then guard = 0 end
-        effectiveMs = PingP75 + math.min(PingJitter * 0.5, guard)
-    end
-
-    local excessMs = effectiveMs - baselineMs
-    if excessMs < 0 then excessMs = 0 end
-
-    local mult = tonumber(cfg.PingCompensationMultiplier) or 1
-    if mult < 0 then mult = 0 end
-
-    local comp = (excessMs / 1000) * mult
-    comp = comp + math.max(0, tonumber(cfg.PingCompensationExtraLead) or 0) / 1000
-
-    local cap = tonumber(cfg.PingCompensationMax) or 0.5
-    if cap > 0 and comp > cap then comp = cap end
-    if comp < 0 then comp = 0 end
-    return comp
+-- ==========================================
+-- OUTCOME FEEDBACK (Experimental mode)
+-- ==========================================
+-- Every parry press is followed by exactly one outcome:
+--   PerfectParryVFX  -> perfect
+--   ParryVFX         -> normal parry (pressed early)
+--   Stunned = Hit    -> missed (pressed late)
+-- Yellow means the window was open but not the perfect part, so the press can
+-- move later; a hit means it moved too far and must come back earlier.
+local function NoteAttempt(action)
+    if action ~= "Parry" and action ~= "Block" and action ~= "Counter" then return end
+    LastAttemptAt = os.clock()
 end
+
+local function ResolveAttempt(kind)
+    if not LastAttemptAt then return end
+    local age = os.clock() - LastAttemptAt
+    LastAttemptAt = nil
+    if age > 0.75 then return end
+
+    local cfg = getgenv().ParryConfig
+    if not cfg or GetCompMode() ~= "Experimental" then return end
+
+    if kind == "perfect" then
+        AutoPerfect = AutoPerfect + 1
+        AutoLeadMs = AutoLeadMs - 0.25
+    elseif kind == "parry" then
+        AutoParry = AutoParry + 1
+        AutoLeadMs = AutoLeadMs - 4
+    else
+        AutoMiss = AutoMiss + 1
+        AutoLeadMs = AutoLeadMs + 8
+    end
+
+    if AutoLeadMs > 150 then AutoLeadMs = 150 end
+    if AutoLeadMs < -80 then AutoLeadMs = -80 end
+end
+
+getgenv().EvtPing = function()
+    print(string.format(
+        "[EVT] ping %.0fms  mode %s  lead %.0fms (raw %.0f)  auto %+.1fms  perfect %d / parry %d / miss %d",
+        CachedPingMs, GetCompMode(), StableCompMs or 0, CompRawMs,
+        AutoLeadMs, AutoPerfect, AutoParry, AutoMiss))
+end
+
+getgenv().EvtPingReset = function()
+    AutoLeadMs = 0
+    AutoPerfect, AutoParry, AutoMiss = 0, 0, 0
+    RequestPingCompResync()
+    print("[EVT] ping stats cleared")
+end
+
+task.spawn(function()
+    local vfx = workspace:WaitForChild("ClientVFX", 30)
+    if not vfx then return end
+    vfx.ChildAdded:Connect(function(child)
+        local name = child.Name
+        if name == "PerfectParryVFX" then
+            ResolveAttempt("perfect")
+        elseif name == "ParryVFX" then
+            ResolveAttempt("parry")
+        end
+    end)
+end)
+
+local StunWatched = nil
+local function BindStunWatch(char)
+    if not char or StunWatched == char then return end
+    StunWatched = char
+    pcall(function()
+        char.AttributeChanged:Connect(function(name)
+            if name ~= "Stunned" then return end
+            if char:GetAttribute("Stunned") == true then
+                ResolveAttempt("miss")
+            end
+        end)
+    end)
+end
+
+BindStunWatch(LocalPlayer.Character)
+LocalPlayer.CharacterAdded:Connect(function(char)
+    task.wait(0.3)
+    BindStunWatch(char)
+end)
 
 -- ==========================================
 -- FRAME OVERHEAD CORRECTION
@@ -269,10 +458,17 @@ end
 -- BLOCK INPUT SYSTEM
 -- ==========================================
 local BLOCK_ACTION_NAME = "EvtariwareBlock"
-local blockInputExpiresAt = 0
+local BLOCK_INPUT_PRIORITY = 3000
+
 local blockInputBound = false
 local blockInputKeySig = ""
-local blockInputWatchdogRunning = false
+
+-- Holds are opened as soon as an enemy starts an animation you have a timing
+-- for, so your own attacks are swallowed before the parry moment. They close on
+-- their own when the animation stops/cancels, or when the enemy leaves the block
+-- hitbox - a cancelled move gives your inputs back immediately.
+local BlockHolds = {}
+local BlockPunishUntil = 0
 
 local function GetBlockInputKeys()
     local cfg = getgenv().ParryConfig
@@ -293,7 +489,14 @@ local function GetBlockInputKeys()
     return keys
 end
 
+local function GetBlockKeySignature(keys)
+    local sigParts = {}
+    for _, k in ipairs(keys) do table.insert(sigParts, tostring(k)) end
+    return table.concat(sigParts, "|")
+end
+
 local function UnbindBlockInput()
+    if not blockInputBound then return end
     blockInputBound = false
     blockInputKeySig = ""
     pcall(function()
@@ -301,64 +504,136 @@ local function UnbindBlockInput()
     end)
 end
 
-local function WatchBlockInputWindow()
-    if blockInputWatchdogRunning then return end
-    blockInputWatchdogRunning = true
-    task.spawn(function()
-        while blockInputBound do
-            if not getgenv().ParryConfig.BlockInputEnabled then
-                UnbindBlockInput()
-                break
-            end
-            if os.clock() >= blockInputExpiresAt then
-                UnbindBlockInput()
-                break
-            end
-            task.wait(0.03)
-        end
-        blockInputWatchdogRunning = false
-    end)
+local function IsCharInBlockRange(char, size)
+    local myChar = LocalPlayer.Character
+    if not myChar or not char then return false end
+    local myHrp = myChar:FindFirstChild("HumanoidRootPart")
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not myHrp or not hrp then return false end
+    local rel = myHrp.CFrame:PointToObjectSpace(hrp.Position)
+    local half = size / 2
+    return math.abs(rel.X) <= half and math.abs(rel.Y) <= half and math.abs(rel.Z) <= half
 end
 
-local function TriggerBlockInput()
+local function BlockInputRangeSize()
+    local mult = tonumber(getgenv().ParryConfig.BlockInputHitboxMultiplier) or 1
+    if mult <= 0 then mult = 1 end
+    return 25 * mult
+end
+
+local function PruneBlockHolds()
+    local now = os.clock()
+    local range = BlockInputRangeSize()
+    for track, info in pairs(BlockHolds) do
+        local dead = false
+        if now >= info.expiresAt then dead = true end
+        if not dead and (not info.char or not info.char.Parent) then dead = true end
+        if not dead and info.track and not info.track.IsPlaying and info.track.TimePosition <= 0 then
+            dead = true
+        end
+        -- Enemy walked out of block range: give inputs back immediately.
+        if not dead and not IsCharInBlockRange(info.char, range) then dead = true end
+        if dead then BlockHolds[track] = nil end
+    end
+end
+
+local function BlockHoldInRange()
+    local range = BlockInputRangeSize()
+    for _, info in pairs(BlockHolds) do
+        if info.char and info.char.Parent and IsCharInBlockRange(info.char, range) then
+            return true
+        end
+    end
+    return false
+end
+
+local function ShouldBlockInput()
+    local cfg = getgenv().ParryConfig
+    if not cfg or not cfg.BlockInputEnabled then return false end
+    if os.clock() < BlockPunishUntil then return true end
+    return BlockHoldInRange()
+end
+
+-- The action stays bound for as long as the feature is enabled and decides per
+-- input event. Binding and unbinding around each hold left 30ms windows where a
+-- press could slip through, which is exactly the press that ruins a parry.
+local function BlockInputHandler(_, inputState, _)
+    if inputState ~= Enum.UserInputState.Begin then
+        return Enum.ContextActionResult.Pass
+    end
+    if ShouldBlockInput() then
+        return Enum.ContextActionResult.Sink
+    end
+    return Enum.ContextActionResult.Pass
+end
+
+local function UpdateBlockInputBind()
+    local cfg = getgenv().ParryConfig
+    if not cfg or not cfg.BlockInputEnabled then
+        UnbindBlockInput()
+        if next(BlockHolds) ~= nil then BlockHolds = {} end
+        return
+    end
+
+    local keys = GetBlockInputKeys()
+    if #keys == 0 then
+        UnbindBlockInput()
+        return
+    end
+
+    local sig = GetBlockKeySignature(keys)
+    if blockInputBound and sig == blockInputKeySig then return end
+    UnbindBlockInput()
+
+    local ok = pcall(function()
+        ContextActionService:BindActionAtPriority(
+            BLOCK_ACTION_NAME,
+            BlockInputHandler,
+            false,
+            BLOCK_INPUT_PRIORITY,
+            table.unpack(keys)
+        )
+    end)
+    if ok then
+        blockInputBound = true
+        blockInputKeySig = sig
+    end
+end
+
+local function AddBlockHold(track, char)
+    local cfg = getgenv().ParryConfig
+    if not cfg or not cfg.BlockInputEnabled then return end
+    if not track or not char then return end
+
+    local length = tonumber(track.Length) or 0
+    local life = length + 0.5
+    if life < 1.5 then life = 1.5 elseif life > 8 then life = 8 end
+    BlockHolds[track] = {char = char, track = track, expiresAt = os.clock() + life}
+end
+
+local function RemoveBlockHold(track)
+    if track then BlockHolds[track] = nil end
+end
+
+local function ExtendBlockInputPunish(char)
     local cfg = getgenv().ParryConfig
     if not cfg or not cfg.BlockInputEnabled then return end
 
     local punishTime = tonumber(cfg.BlockInputPunishableTime) or 0.5
     if punishTime <= 0 then return end
 
-    local keys = GetBlockInputKeys()
-    if #keys == 0 then return end
-
-    -- Renew the window on every new reaction instead of letting an older
-    -- timer unbind it early.
-    blockInputExpiresAt = os.clock() + punishTime
-
-    local sigParts = {}
-    for _, k in ipairs(keys) do table.insert(sigParts, tostring(k)) end
-    local sig = table.concat(sigParts, "|")
-
-    if blockInputBound and sig ~= blockInputKeySig then
-        UnbindBlockInput()
-    end
-
-    if not blockInputBound then
-        local ok = pcall(function()
-            ContextActionService:BindActionAtPriority(
-                BLOCK_ACTION_NAME,
-                function() return Enum.ContextActionResult.Sink end,
-                false,
-                3000,
-                table.unpack(keys)
-            )
-        end)
-        if not ok then return end
-        blockInputBound = true
-        blockInputKeySig = sig
-    end
-
-    WatchBlockInputWindow()
+    BlockPunishUntil = math.max(BlockPunishUntil, os.clock() + punishTime)
 end
+
+task.spawn(function()
+    while true do
+        pcall(function()
+            PruneBlockHolds()
+            UpdateBlockInputBind()
+        end)
+        task.wait(0.03)
+    end
+end)
 
 -- ==========================================
 -- TRUE DODGE
@@ -417,6 +692,49 @@ UserInputService.InputBegan:Connect(function(input, gameProcessed)
 end)
 
 -- ==========================================
+-- AUTO DEFENSE KEYBIND
+-- ==========================================
+local AutoDefenseKeyChangedAt = -1
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed then return end
+    local opt = Options and Options.APKeybind
+    if not opt or not opt.Value then return end
+
+    local keyName = tostring(opt.Value)
+    if keyName == '' or keyName == 'None' then return end
+    if os.clock() - AutoDefenseKeyChangedAt < 0.4 then return end
+
+    local pressedName
+    if input.UserInputType == Enum.UserInputType.Keyboard then
+        pressedName = input.KeyCode.Name
+    elseif input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.MouseButton2
+        or input.UserInputType == Enum.UserInputType.MouseButton3 then
+        pressedName = input.UserInputType.Name
+    else
+        return
+    end
+
+    if pressedName ~= keyName then return end
+
+    local cfg = getgenv().ParryConfig
+    if not cfg then return end
+
+    cfg.Enabled = not cfg.Enabled
+    if not isUpdatingUI and Options.ADM then
+        isUpdatingUI = true
+        pcall(function() Options.ADM:SetValue(cfg.Enabled) end)
+        isUpdatingUI = false
+    end
+    pcall(function()
+        if getgenv().ParryConfig.AutoDefenseKeyNotify ~= false then
+            Library:Notify('Auto Defense ' .. (cfg.Enabled and 'ON' or 'OFF'), 2)
+        end
+    end)
+end)
+
+-- ==========================================
 -- COUNTER COOLDOWN TRACKING
 -- ==========================================
 local function GetReadyCounterSlot()
@@ -471,6 +789,112 @@ local function ExecuteCounter()
 end
 
 -- ==========================================
+-- LIVE STATE (character attributes)
+-- ==========================================
+-- The character carries its own combat state as attributes:
+--   Blocking          bool      true while the block input is held
+--   ParryCooldownEnd  number    absolute server time the parry is back
+--   ParryAnimating    bool      parry animation is playing
+--   ParryWindow       bool      parry frames are active right now
+--   Stunned / StunKind          hit stun
+--   Ragdolled         bool
+--   CombatTag / CombatTagEnd
+-- Reading these removes the GUI scrape and the 0.5s guess.
+
+local function GetMyChar()
+    return LocalPlayer.Character
+end
+
+local function GetStateAttr(name)
+    local char = GetMyChar()
+    if not char then return nil end
+    local ok, value = pcall(function() return char:GetAttribute(name) end)
+    if ok then return value end
+    return nil
+end
+
+local function GetServerTimeNow()
+    local ok, t = pcall(function() return workspace:GetServerTimeNow() end)
+    if ok and type(t) == "number" then return t end
+    return nil
+end
+
+-- Client wall clock in Unix seconds with sub-second precision. Used when the
+-- server clock is not on the same timeline as ParryCooldownEnd.
+local function LocalUnixNow()
+    local ok, ms = pcall(function() return DateTime.now().UnixTimestampMillis end)
+    if ok and type(ms) == "number" and ms > 1e12 then return ms / 1000 end
+    return os.time()
+end
+
+-- ParryCooldownEnd is an absolute Unix timestamp (e.g. 1795917984.065671), not
+-- time-since-server-start. Executors expose different clocks, so try the
+-- server clock and the local wall clock and accept whichever lands on the
+-- same timeline. A >1h difference means that clock is unusable.
+local function GetAttrCooldownRemaining()
+    local endTime = tonumber(GetStateAttr("ParryCooldownEnd"))
+    if not endTime or endTime <= 0 then return nil end
+
+    -- Prefer the server clock (it wrote the attribute); fall back to local wall
+    -- time. A >1h difference means that clock is unusable.
+    for _, now in ipairs({GetServerTimeNow(), LocalUnixNow()}) do
+        if type(now) == "number" then
+            local left = endTime - now
+            if left > -3600 and left < 3600 then
+                if left < 0 then left = 0 end
+                return left
+            end
+        end
+    end
+    return nil
+end
+
+local function IsBlockingState()
+    return GetStateAttr("Blocking") == true
+end
+
+local function IsParryWindowOpen()
+    return GetStateAttr("ParryWindow") == true
+end
+
+-- Stunned covers hit stun; Ragdolled covers knockdown. Never spend a parry
+-- while either is set - the press is swallowed and the cooldown is wasted.
+local function IsStunnedState()
+    if GetStateAttr("Ragdolled") == true then return true end
+    if GetStateAttr("Stunned") == true then return true end
+    return false
+end
+
+-- Invincibility frames. A parry spent here covers a hit that could not land.
+local function IsInvincibleState()
+    if GetStateAttr("IFrames") == true then return true end
+    if GetStateAttr("EvasiveFrames") == true then return true end
+    return false
+end
+
+local function CanActNow()
+    return not IsStunnedState() and not IsInvincibleState()
+end
+
+getgenv().EvtState = function()
+    local char = GetMyChar()
+    if not char then
+        print("[EVT] no character")
+        return
+    end
+    local cd = GetAttrCooldownRemaining()
+    local srv = GetServerTimeNow()
+    print(string.format(
+        "[EVT] blocking=%s parryWindow=%s stunned=%s ragdolled=%s parryCD=%s",
+        tostring(IsBlockingState()), tostring(IsParryWindowOpen()),
+        tostring(GetStateAttr("Stunned")), tostring(GetStateAttr("Ragdolled")),
+        cd and string.format("%.3fs", cd) or "n/a"))
+    print(string.format("[EVT] rawEnd=%s serverNow=%s localNow=%.3f",
+        tostring(GetStateAttr("ParryCooldownEnd")),
+        srv and string.format("%.3f", srv) or "nil", LocalUnixNow()))
+end
+
+-- ==========================================
 -- PRECISE COOLDOWNS
 -- ==========================================
 local function GetWeaponCooldownContainer()
@@ -505,33 +929,90 @@ local function GetGuiCooldownRemaining(frameName)
     return nil
 end
 
+local CooldownSource = "timer"
+
 local function GetCooldownState()
     local now = os.clock()
-    local parryLeft = GetGuiCooldownRemaining("Parry")
-    local dashLeft = GetGuiCooldownRemaining("Dash")
 
-    if parryLeft == nil then
-        parryLeft = math.max(0, PARRY_COOLDOWN_TIME - (now - lastParryPress))
+    -- Parry: attribute first (exact, server-timed), then the GUI, then the
+    -- local press timer as a last resort.
+    local parryLeft = GetAttrCooldownRemaining()
+    if parryLeft ~= nil then
+        CooldownSource = "attribute"
+    else
+        parryLeft = GetGuiCooldownRemaining("Parry")
+        if parryLeft ~= nil then
+            CooldownSource = "gui"
+        else
+            CooldownSource = "timer"
+            parryLeft = math.max(0, PARRY_COOLDOWN_TIME - (now - lastParryPress))
+        end
     end
+
+    local dashLeft = GetGuiCooldownRemaining("Dash")
     if dashLeft == nil then
         dashLeft = math.max(0, ROLL_KEY_COOLDOWN - (now - lastRollKey))
+    end
+
+    -- Already mid-dash: a roll press right now is swallowed.
+    if GetStateAttr("Dashing") == true and dashLeft < 0.05 then
+        dashLeft = 0.05
     end
     return parryLeft, dashLeft
 end
 
-local function SelectFallbackAction(enemyChar, allowCounter)
-    if allowCounter == nil then allowCounter = true end
-    local cfg = getgenv().ParryConfig
-    local parryLeft, dashLeft = GetCooldownState()
-    local counterReady = false
-    if allowCounter then counterReady = GetReadyCounterSlot() ~= nil end
+-- Which fallback rungs the user enabled in the Defense Fallback dropdown.
+local function IsFallbackEnabled(name)
+    local fb = getgenv().ParryConfig.DefenseFallback
+    if type(fb) ~= "table" then return false end
+    return fb[name] == true
+end
 
-    if cfg.RollIfBehind and IsOpponentBehind(enemyChar) and dashLeft <= 0 then return "Roll" end
-    if allowCounter and cfg.CounterInsteadOfParry and counterReady then return "Counter" end
+-- Fixed ladder: parry > counter > roll > block. Parry always fires first;
+-- counter, roll and block join only when selected in the dropdown. Nothing
+-- selected and parry on cooldown = no press.
+-- Blocking with a nearly full posture bar gets you broken, which is worse than
+-- eating the hit. Above 80% the block rung is skipped entirely.
+local function IsPostureCritical()
+    if GetStateAttr("PostureBroken") == true then return true end
+    local posture = tonumber(GetStateAttr("Posture"))
+    local maxPosture = tonumber(GetStateAttr("MaxPosture"))
+    if not posture or not maxPosture or maxPosture <= 0 then return false end
+    return (posture / maxPosture) >= 0.8
+end
+
+-- Fixed ladder: parry > counter > roll > block. Parry always fires first;
+-- counter, roll and block join only when selected in the dropdown. A point can
+-- additionally opt out of any rung. Nothing available = no press.
+local function SelectFallbackAction(enemyChar, counterAllowed)
+    if counterAllowed == nil then counterAllowed = true end
+
+    -- Stunned or ragdolled: a press is swallowed and the cooldown is burned,
+    -- so spend nothing.
+    if not CanActNow() then return nil end
+
+    -- Parry frames are already active: a second press cancels the window and
+    -- would not add coverage.
+    if IsParryWindowOpen() then return nil end
+
+    local parryLeft, dashLeft = GetCooldownState()
+
+    -- Auto Counter: counter is preferred over parry when one is ready.
+    if counterAllowed and getgenv().ParryConfig.CounterInsteadOfParry then
+        if GetReadyCounterSlot() ~= nil then return "Counter" end
+    end
+
     if parryLeft <= 0 then return "Parry" end
-    if cfg.RollOnParryCooldown and dashLeft <= 0 then return "Roll" end
-    if allowCounter and cfg.CounterAsFallback and counterReady then return "Counter" end
-    return "Parry"
+
+    if counterAllowed and IsFallbackEnabled("Counter") then
+        if GetReadyCounterSlot() ~= nil then return "Counter" end
+    end
+
+    if IsFallbackEnabled("Roll") and dashLeft <= 0 then return "Roll" end
+
+    if IsFallbackEnabled("Block") and not IsPostureCritical() then return "Block" end
+
+    return nil
 end
 
 local function ClampPercent(v)
@@ -554,7 +1035,7 @@ end
 local function ApplyCounterChance(action, enemyChar)
     if action ~= "Counter" then return action end
     local cfg = getgenv().ParryConfig
-    if not (cfg.CounterInsteadOfParry or cfg.CounterAsFallback) then return action end
+    if not IsFallbackEnabled("Counter") and not cfg.CounterInsteadOfParry then return action end
 
     local counterChance, missedCounterChance = NormalizePair(cfg.HumanizeCounterChance, cfg.HumanizeMissedCounterChance)
     local roll = math.random() * 100
@@ -573,7 +1054,7 @@ local function ApplyHumanization(action, enemyChar)
         local roll = math.random() * 100
         if roll < rollChance then
             local _, dashLeft = GetCooldownState()
-            if dashLeft <= 0 then return "Roll" end
+            if dashLeft <= 0 and IsFallbackEnabled("Roll") then return "Roll" end
             return "Parry"
         elseif roll < rollChance + missChance then return nil end
         return "Parry"
@@ -594,19 +1075,31 @@ local VALID_SHAPES = { Cube = true, Sphere = true }
 
 local function MakeDefaultHitbox(s)
     s = tonumber(s) or 25
-    return {Size = s, Shape = "Cube", ColorR = 1, ColorG = 0.2, ColorB = 0.2, Transparency = 0.5}
+    return {Size = s, SizeX = s, SizeY = s, SizeZ = s, Shape = "Cube",
+            ColorR = 1, ColorG = 0.2, ColorB = 0.2, Transparency = 0.5}
 end
 
+-- v2 stores per-axis extents. A v1 file only has one scalar, which becomes a
+-- cube so every existing timing keeps exactly the coverage it had before.
 local function NormalizeHitbox(hb, legacy)
     if type(hb) ~= "table" then return MakeDefaultHitbox(legacy) end
     local d = MakeDefaultHitbox(legacy)
-    local size = d.Size
-    if hb.SizeX and hb.SizeY and hb.SizeZ then size = (hb.SizeX + hb.SizeY + hb.SizeZ) / 3
-    elseif hb.Size then size = tonumber(hb.Size) or d.Size end
+
+    local scalar = tonumber(hb.Size) or d.Size
+    local sx = tonumber(hb.SizeX) or scalar
+    local sy = tonumber(hb.SizeY) or scalar
+    local sz = tonumber(hb.SizeZ) or scalar
+    if sx <= 0 then sx = scalar end
+    if sy <= 0 then sy = scalar end
+    if sz <= 0 then sz = scalar end
+
     local shape = hb.Shape
     if type(shape) ~= "string" or not VALID_SHAPES[shape] then shape = d.Shape end
+
     return {
-        Size = size, Shape = shape,
+        Size = math.max(sx, sy, sz),
+        SizeX = sx, SizeY = sy, SizeZ = sz,
+        Shape = shape,
         ColorR = tonumber(hb.ColorR) or d.ColorR,
         ColorG = tonumber(hb.ColorG) or d.ColorG,
         ColorB = tonumber(hb.ColorB) or d.ColorB,
@@ -623,13 +1116,14 @@ local function IsEnemyInHitbox(enemyChar, hitbox)
 
     local hb = NormalizeHitbox(hitbox)
     local relPos = myHrp.CFrame:PointToObjectSpace(enemyHrp.Position)
-    local half = hb.Size / 2
 
     if hb.Shape == "Sphere" then
-        return relPos.Magnitude <= half
-    else
-        return math.abs(relPos.X) <= half and math.abs(relPos.Y) <= half and math.abs(relPos.Z) <= half
+        return relPos.Magnitude <= hb.Size / 2
     end
+
+    return math.abs(relPos.X) <= hb.SizeX / 2
+        and math.abs(relPos.Y) <= hb.SizeY / 2
+        and math.abs(relPos.Z) <= hb.SizeZ / 2
 end
 
 -- Counters are riskier than parry/roll, so they use their own (usually tighter)
@@ -642,8 +1136,13 @@ local function IsCounterInRange(enemyChar, hitbox)
     if globalMult <= 0 then globalMult = 1 end
 
     local hb = NormalizeHitbox(hitbox)
-    local size = math.max(0.1, (hb.Size or 25) * globalMult * mult)
-    return IsEnemyInHitbox(enemyChar, {Size = size, Shape = hb.Shape})
+    local scale = globalMult * mult
+    return IsEnemyInHitbox(enemyChar, {
+        SizeX = math.max(0.1, hb.SizeX * scale),
+        SizeY = math.max(0.1, hb.SizeY * scale),
+        SizeZ = math.max(0.1, hb.SizeZ * scale),
+        Shape = hb.Shape
+    })
 end
 
 local currentHitbox = MakeDefaultHitbox(25)
@@ -676,10 +1175,13 @@ local function StartHitboxVisualizer()
         end
         local hb = currentHitbox
         local size = hb.Size or 25
+        local sx = hb.SizeX or size
+        local sy = hb.SizeY or size
+        local sz = hb.SizeZ or size
         local wantShape = (hb.Shape == "Sphere") and Enum.PartType.Ball or Enum.PartType.Block
 
         if HitboxVisualizerPart.Shape ~= wantShape then HitboxVisualizerPart.Shape = wantShape end
-        HitboxVisualizerPart.Size = Vector3.new(size, size, size)
+        HitboxVisualizerPart.Size = Vector3.new(sx, sy, sz)
         HitboxVisualizerPart.Transparency = hb.Transparency
         HitboxVisualizerPart.Color = Color3.new(hb.ColorR, hb.ColorG, hb.ColorB)
         HitboxVisualizerPart.CFrame = hrp.CFrame
@@ -714,6 +1216,9 @@ local function StartLiveHitbox(track, enemyChar, hitbox)
     if mult <= 0 then mult = 1 end
 
     local size = math.max(0.1, (hb.Size or 25) * mult)
+    local sx = math.max(0.1, (hb.SizeX or hb.Size or 25) * mult)
+    local sy = math.max(0.1, (hb.SizeY or hb.Size or 25) * mult)
+    local sz = math.max(0.1, (hb.SizeZ or hb.Size or 25) * mult)
     local part = Instance.new("Part")
     part.Name = "Evtariware_LiveHitbox"
     part.Anchored = true
@@ -723,7 +1228,7 @@ local function StartLiveHitbox(track, enemyChar, hitbox)
     part.CastShadow = false
     part.Material = Enum.Material.ForceField
     part.Shape = (hb.Shape == "Sphere") and Enum.PartType.Ball or Enum.PartType.Block
-    part.Size = Vector3.new(size, size, size)
+    part.Size = Vector3.new(sx, sy, sz)
     part.Color = Color3.new(hb.ColorR or 1, hb.ColorG or 0.2, hb.ColorB or 0.2)
     part.Transparency = hb.Transparency or 0.5
     part.Parent = workspace
@@ -806,14 +1311,101 @@ local function RemoveBlacklist(id) if id then getgenv().ParryConfig.Blacklist[to
 
 local timingFileAnimCache = {}
 
+-- Stable identity for a point. Names are display only and get renumbered, so
+-- anything that needs to refer to a specific point keys off this instead.
+local function MakePointId()
+    local alphabet = "0123456789abcdef"
+    local out = "p"
+    for _ = 1, 8 do
+        local i = math.random(1, #alphabet)
+        out = out .. alphabet:sub(i, i)
+    end
+    return out
+end
+
+local TIMING_FILE_VERSION = 2
+
+-- Timing files are written by hand here rather than through JSONEncode so the
+-- layout is stable and readable: fixed key order, indented. Only data the
+-- script actually reads is persisted - hitbox colour and transparency are
+-- editor-only and never saved.
+local function JsonQuote(value)
+    local ok, out = pcall(function() return HttpService:JSONEncode(tostring(value)) end)
+    if ok and type(out) == "string" then return out end
+    return '"' .. tostring(value):gsub('[%z\1-\31\\"]', function(c)
+        return string.format("\\u%04x", string.byte(c))
+    end) .. '"'
+end
+
+local function NumText(value)
+    local n = tonumber(value) or 0
+    local s = string.format("%.6f", n)
+    s = s:gsub("0+$", ""):gsub("%.$", "")
+    if s == "" or s == "-" then s = "0" end
+    return s
+end
+
+local function SerializeTiming(data)
+    local out = {}
+    local function add(line) out[#out + 1] = line end
+
+    add("{")
+    add('  "Version": ' .. NumText(data.Version) .. ',')
+    add('  "AnimId": ' .. JsonQuote(data.AnimId) .. ',')
+    add('  "Name": ' .. JsonQuote(data.Name) .. ',')
+    add('  "Hitbox": {')
+    add('    "Shape": ' .. JsonQuote(data.Hitbox.Shape) .. ',')
+    add('    "SizeX": ' .. NumText(data.Hitbox.SizeX) .. ',')
+    add('    "SizeY": ' .. NumText(data.Hitbox.SizeY) .. ',')
+    add('    "SizeZ": ' .. NumText(data.Hitbox.SizeZ))
+    add("  },")
+    add('  "Points": [')
+
+    for i, pt in ipairs(data.Points) do
+        add("    {")
+        add('      "Id": ' .. JsonQuote(pt.Id) .. ',')
+        add('      "Name": ' .. JsonQuote(pt.Name) .. ',')
+        add('      "Delay": ' .. NumText(pt.Delay) .. ',')
+        add('      "Action": ' .. JsonQuote(pt.Action))
+        add("    }" .. (i < #data.Points and "," or ""))
+    end
+
+    add("  ]")
+    add("}")
+    return table.concat(out, "\n")
+end
+
 local function SaveTimingFile(name, animId, points, hitbox)
     if not name or name == "" then return false, "No name" end
     if not animId or animId == "" then return false, "No ID" end
-    local data = {AnimId = animId, Name = name, Points = points, Hitbox = hitbox, Enabled = true}
-    local ok, enc = pcall(function() return HttpService:JSONEncode(data) end)
-    if not ok then return false, "Encode failed" end
-    local ok2 = pcall(function() writefile(TimingsFolder .. "/" .. name .. ".json", enc) end)
-    if not ok2 then return false, "Write failed" end
+
+    local outPoints = {}
+    for i, pt in ipairs(points) do
+        outPoints[i] = {
+            Id = (type(pt.Id) == "string" and pt.Id ~= "") and pt.Id or MakePointId(),
+            Name = pt.Name or ("Point" .. i),
+            Delay = tonumber(pt.Delay) or 0.15,
+            Action = pt.Action or "Parry"
+        }
+    end
+
+    local hb = NormalizeHitbox(hitbox)
+    local data = {
+        Version = TIMING_FILE_VERSION,
+        AnimId = animId,
+        Name = name,
+        Hitbox = {
+            Shape = hb.Shape,
+            SizeX = hb.SizeX,
+            SizeY = hb.SizeY,
+            SizeZ = hb.SizeZ
+        },
+        Points = outPoints
+    }
+
+    local text = SerializeTiming(data)
+    local ok = pcall(function() writefile(TimingsFolder .. "/" .. name .. ".json", text) end)
+    if not ok then return false, "Write failed" end
     timingFileAnimCache[name] = animId
     return true
 end
@@ -823,11 +1415,28 @@ local function LoadTimingFile(name)
     if not isfile(path) then return nil end
     local ok, dec = pcall(function() return HttpService:JSONDecode(readfile(path)) end)
     if not ok or not dec or not dec.AnimId then return nil end
+
     local points = dec.Points
-    if not points then points = { {Name="Point1", Action=dec.Action or "Parry", Delay=dec.Delay or 0.15} } end
+    if type(points) ~= "table" then
+        points = { {Name = "Point1", Action = dec.Action or "Parry", Delay = dec.Delay or 0.15} }
+    end
+
+    -- Upgrade in memory. Points get an ID and a real name; they are written
+    -- back in the current format the next time the file is saved.
+    for i, pt in ipairs(points) do
+        if type(pt) ~= "table" then
+            pt = {Name = "Point" .. i, Action = "Parry", Delay = 0.15}
+            points[i] = pt
+        end
+        if type(pt.Id) ~= "string" or pt.Id == "" then pt.Id = MakePointId() end
+        if type(pt.Name) ~= "string" or pt.Name == "" then pt.Name = "Point" .. i end
+        if type(pt.Delay) ~= "number" then pt.Delay = tonumber(pt.Delay) or 0.15 end
+        if type(pt.Action) ~= "string" then pt.Action = "Parry" end
+        pt.Allow = nil
+    end
 
     getgenv().ParryConfig.Profiles[dec.AnimId] = {
-        Name = dec.Name or name, Points = points, 
+        Name = dec.Name or name, Points = points,
         Hitbox = NormalizeHitbox(dec.Hitbox, dec.HitboxSize), Enabled = true
     }
     timingFileAnimCache[name] = dec.AnimId
@@ -900,10 +1509,20 @@ end
 -- ==========================================
 -- CORE ACTIONS
 -- ==========================================
+-- If a block hold is still down, release it before pressing again. Otherwise
+-- the next press is swallowed because the key is already held.
+local blockHoldUntil = 0
+local blockHoldToken = 0
+
 local function SendParryKey()
     local now = os.clock()
     if now - lastParryKey < PARRY_KEY_COOLDOWN then return false end
     lastParryKey = now
+    if blockHoldUntil > 0 then
+        blockHoldUntil = 0
+        blockHoldToken = blockHoldToken + 1
+        pcall(function() VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.F, false, game) end)
+    end
     VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.F, false, game)
     task.wait(0.05)
     VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.F, false, game)
@@ -924,6 +1543,39 @@ end
 local function ExecuteParry() if SendParryKey() then lastParryPress = os.clock(); return true end return false end
 local function ExecuteRoll() return SendRollKey() end
 
+-- Block fallback. In this game a parry is a timed block, so holding the same
+-- key gives one parry window and then a normal block. Hold it for a short
+-- moment so it still counts if the hit lands a frame late.
+local function ExecuteBlock(holdSeconds)
+    local now = os.clock()
+    if now - lastParryKey < PARRY_KEY_COOLDOWN then return false end
+
+    local hold = tonumber(holdSeconds) or 0.30
+    if hold <= 0 then hold = 0.30 end
+
+    lastParryKey = now
+    lastParryPress = now
+    blockHoldUntil = now + hold
+    blockHoldToken = blockHoldToken + 1
+    local token = blockHoldToken
+
+    local ok = pcall(function()
+        VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.F, false, game)
+    end)
+    if not ok then
+        blockHoldUntil = 0
+        return false
+    end
+
+    task.delay(hold, function()
+        -- A newer hold owns the key now; do not release it early.
+        if blockHoldToken ~= token then return end
+        blockHoldUntil = 0
+        pcall(function() VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.F, false, game) end)
+    end)
+    return true
+end
+
 local function ExecuteRollCancel()
     if type(mouse2click) == "function" then if pcall(mouse2click) then return true end end
     if type(mouse2press) == "function" then
@@ -943,13 +1595,34 @@ local function ExecuteRollCancel()
 end
 
 local function ExecuteAction(action)
+    NoteAttempt(action)
+    if action == "Block" then
+        if ExecuteBlock(getgenv().ParryConfig.FallbackBlockHold) then return "Block" end
+        return nil
+    end
     if action == "Roll" then
         if not ExecuteRoll() then ExecuteParry(); return "Parry" end
         if getgenv().ParryConfig.AutoRollCancel then
             local cancelDelay = tonumber(getgenv().ParryConfig.RollCancelDelay) or 0
             if cancelDelay < 0 then cancelDelay = 0 end
-            task.delay(cancelDelay, function()
-                if cancelDelay <= 0 then task.wait() end
+            task.spawn(function()
+                -- Measure the cancel from the roll actually starting, not from
+                -- the key press: DashStartedAt is the game's own start time.
+                local waited = 0
+                while waited < 0.2 do
+                    if GetStateAttr("Dashing") == true then break end
+                    waited = waited + task.wait()
+                end
+
+                local startedAt = tonumber(GetStateAttr("DashStartedAt"))
+                if startedAt then
+                    while (workspace.DistributedGameTime - startedAt) < cancelDelay do
+                        task.wait()
+                    end
+                elseif cancelDelay > 0 then
+                    task.wait(cancelDelay)
+                end
+
                 pcall(ExecuteRollCancel)
             end)
         end
@@ -1017,6 +1690,7 @@ local function OnAnimationPlayed(humanoid, track)
         track.Stopped:Connect(function()
             ActiveTracks[track] = nil
             FeintedTracks[track] = nil
+            RemoveBlockHold(track)
             StopLiveHitbox(track)
         end)
 
@@ -1042,6 +1716,8 @@ local function OnAnimationPlayed(humanoid, track)
         end
 
         if #pointsToRun == 0 then return end
+
+        AddBlockHold(track, char)
 
         local hb = profile.Hitbox or MakeDefaultHitbox(profile.HitboxSize or 25)
 
@@ -1075,23 +1751,26 @@ local function OnAnimationPlayed(humanoid, track)
                 local willBeRoll = false
                 local counterInRange = true
                 if (pt.Action or "Parry") == "Parry" then
-                    local cfg = getgenv().ParryConfig
                     local parryCDLeft, rollCDLeft = GetCooldownState()
-                    local counterReady = GetReadyCounterSlot() ~= nil
                     local parryReadyAtTrigger = parryCDLeft <= compensatedDelay
                     local dashReadyAtTrigger = rollCDLeft <= compensatedDelay
-                    local rollBehind = cfg.RollIfBehind and IsOpponentBehind(char) and dashReadyAtTrigger
 
                     counterInRange = IsCounterInRange(char, hb)
 
-                    if rollBehind then willBeRoll = true
-                    else
-                        if cfg.CounterInsteadOfParry and counterReady and counterInRange then willBeCounter = true
-                        elseif cfg.CounterAsFallback and counterReady and counterInRange then
-                            local rollOnCD = cfg.RollOnParryCooldown and dashReadyAtTrigger
-                            if not parryReadyAtTrigger and not rollOnCD then willBeCounter = true end
+                    -- Mirror the ladder so the matching delay offset is applied:
+                    -- parry > counter > roll > block.
+                    local counterRung = false
+                    if IsFallbackEnabled("Counter") then
+                        counterRung = GetReadyCounterSlot() ~= nil and counterInRange
+                    end
+                    local rollRung = IsFallbackEnabled("Roll") and dashReadyAtTrigger
+
+                    if not parryReadyAtTrigger then
+                        if counterRung then
+                            willBeCounter = true
+                        elseif rollRung then
+                            willBeRoll = true
                         end
-                        if not willBeCounter and not parryReadyAtTrigger and cfg.RollOnParryCooldown and dashReadyAtTrigger then willBeRoll = true end
                     end
                 end
 
@@ -1113,6 +1792,7 @@ local function OnAnimationPlayed(humanoid, track)
                 end
 
                 local startClock = os.clock()
+                local spawnComp = GetPingCompensation()
                 local fireClock = startClock + delay
                 local shouldFire = true
                 local triggeredEarly = false
@@ -1122,7 +1802,14 @@ local function OnAnimationPlayed(humanoid, track)
                 -- Wait on Heartbeat while re-validating the attack every frame
                 if delay > 0 then
                     while true do
-                        if os.clock() >= fireClock then
+                        -- Re-evaluate the lead each frame instead of using the
+                        -- snapshot taken at scheduling time. The value is slew
+                        -- limited, so this cannot pull a press in early.
+                        local compShift = spawnComp - GetPingCompensation()
+                        if compShift > 0.03 then compShift = 0.03 end
+                        if compShift < -0.03 then compShift = -0.03 end
+
+                        if os.clock() >= fireClock + compShift then
                             reachedDeadline = true
                             break
                         end
@@ -1135,6 +1822,8 @@ local function OnAnimationPlayed(humanoid, track)
                         if not track.IsPlaying then
                             if getgenv().ParryConfig.ReactToFeints and IsFeintPlaying(char) then
                                 FeintedTracks[track] = true
+                                -- Move was faked/cancelled: give the player's inputs back.
+                                RemoveBlockHold(track)
                                 local reactChance = 100
                                 if getgenv().ParryConfig.HumanizationEnabled then reactChance = ClampPercent(getgenv().ParryConfig.HumanizeReactToFeintChance) end
                                 if math.random() * 100 < reactChance then triggeredEarly = true else shouldFire = false end
@@ -1164,9 +1853,19 @@ local function OnAnimationPlayed(humanoid, track)
                 -- REVERTED FIX #1: Double check track is still playing
                 if not triggeredEarly and not track.IsPlaying then return end
 
+                -- Stunned or ragdolled at the fire moment: the press would be
+                -- swallowed, so skip instead of burning the cooldown.
+                if not CanActNow() then return end
+
                 -- REVERTED FIX #3: Strictly use user-defined hitbox multiplier
-                local hitboxSize = hb.Size * (getgenv().ParryConfig.GlobalHitboxMultiplier or 1)
-                local checkHb = {Size = hitboxSize, Shape = hb.Shape}
+                local globalMult = getgenv().ParryConfig.GlobalHitboxMultiplier or 1
+                if globalMult <= 0 then globalMult = 1 end
+                local checkHb = {
+                    SizeX = math.max(0.1, hb.SizeX * globalMult),
+                    SizeY = math.max(0.1, hb.SizeY * globalMult),
+                    SizeZ = math.max(0.1, hb.SizeZ * globalMult),
+                    Shape = hb.Shape
+                }
                 if not IsEnemyInHitbox(char, checkHb) then return end
 
                 if getgenv().ParryConfig.LimitMaxDistance then
@@ -1188,14 +1887,9 @@ local function OnAnimationPlayed(humanoid, track)
                 action = ApplyHumanization(action, char)
 
                 if action then
-                    -- Trigger Block Input if enemy is within block hitbox
-                    if getgenv().ParryConfig.BlockInputEnabled then
-                        local blockHbSize = 25 * (getgenv().ParryConfig.BlockInputHitboxMultiplier or 1)
-                        if IsEnemyInHitbox(char, {Size = blockHbSize, Shape = "Cube"}) then
-                            TriggerBlockInput()
-                        end
-                    end
-                    
+                    -- Reaction fired: wind-up hold is done, keep a short post-parry block.
+                    RemoveBlockHold(track)
+                    ExtendBlockInputPunish(char)
                     ExecuteAction(action)
                 end
             end)
@@ -1319,8 +2013,14 @@ local uiSuccess, uiErr = pcall(function()
             end
 
             currentPoints = {}
-            for _, pt in ipairs(p.Points) do table.insert(currentPoints, {Name = pt.Name, Action = pt.Action, Delay = pt.Delay}) end
-            RenumberPoints()
+            for _, pt in ipairs(p.Points) do
+                table.insert(currentPoints, {
+                    Id = pt.Id,
+                    Name = pt.Name,
+                    Action = pt.Action,
+                    Delay = pt.Delay
+                })
+            end
             RefreshPointsDropdown(currentPoints[1] and currentPoints[1].Name)
         else
             originalSaveName = ""; saveName = ""
@@ -1334,8 +2034,51 @@ local uiSuccess, uiErr = pcall(function()
     -- ==========================================
     local Assist = Tabs.Combat:AddLeftGroupbox('Assistance')
     Assist:AddToggle('ADM', {Text = 'Auto Defense', Default = false, Callback = function(v) getgenv().ParryConfig.Enabled = v end})
-    Assist:AddToggle('ROC', {Text = 'Roll If Parry On Cooldown', Default = false, Callback = function(v) getgenv().ParryConfig.RollOnParryCooldown = v end})
-    Assist:AddToggle('RIB', {Text = 'Roll If Opponent Is Behind You', Default = false, Callback = function(v) getgenv().ParryConfig.RollIfBehind = v end})
+
+    local apKeyOk = pcall(function()
+        if Assist.AddKeyPicker then
+            Assist:AddKeyPicker('APKeybind', {
+                Default = 'None',
+                SyncToggleState = false,
+                Mode = 'Press',
+                Text = 'Auto Defense Keybind',
+                NoUI = false,
+                ChangedCallback = function()
+                    AutoDefenseKeyChangedAt = os.clock()
+                end
+            })
+        elseif Assist.AddKeybind then
+            Assist:AddKeybind('APKeybind', {
+                Default = 'None',
+                SyncToggleState = false,
+                Mode = 'Press',
+                Text = 'Auto Defense Keybind',
+                NoUI = false,
+                ChangedCallback = function()
+                    AutoDefenseKeyChangedAt = os.clock()
+                end
+            })
+        else
+            error("AddKeyPicker missing")
+        end
+    end)
+    if not apKeyOk then
+        Assist:AddInput('APKeybind', {Default = '', Text = 'Auto Defense Keybind (key name)', Placeholder = 'e.g. Z', Finished = true})
+    end
+    Assist:AddDropdown('DFB', {
+        Values = {'Counter', 'Roll', 'Block'},
+        Default = {'Roll', 'Block'},
+        Multi = true,
+        Text = 'Defense Fallback',
+        Callback = function(v)
+            local set = {Counter = false, Roll = false, Block = false}
+            for val in pairs(v) do
+                if set[val] ~= nil then set[val] = true end
+            end
+            getgenv().ParryConfig.DefenseFallback = set
+        end
+    })
+    Assist:AddToggle('ADNotify', {Text = 'Keybind Notification', Default = true, Callback = function(v) getgenv().ParryConfig.AutoDefenseKeyNotify = v end})
 
     Assist:AddSlider('RDO', {Text = 'Roll Delay Offset', Default = 0, Min = -1, Max = 1, Rounding = 3, Callback = function(v)
         getgenv().ParryConfig.RollDelayOffset = v
@@ -1349,7 +2092,7 @@ local uiSuccess, uiErr = pcall(function()
         end
     end})
 
-    Assist:AddToggle('ARC', {Text = 'Roll Cancel', Default = false, Callback = function(v) getgenv().ParryConfig.AutoRollCancel = v end})
+    Assist:AddToggle('ARC', {Text = 'Roll Cancel', Default = true, Callback = function(v) getgenv().ParryConfig.AutoRollCancel = v end})
     Assist:AddToggle('RTF', {Text = 'React to Feints', Default = false, Callback = function(v) getgenv().ParryConfig.ReactToFeints = v end})
     
     Assist:AddSlider('RCD', {Text = 'Roll Cancel Delay', Default = 0.1, Min = 0, Max = 1, Rounding = 3, Callback = function(v) 
@@ -1378,11 +2121,11 @@ local uiSuccess, uiErr = pcall(function()
             if not isUpdatingUI and Options.BIHB then isUpdatingUI = true; Options.BIHB:SetValue(num); isUpdatingUI = false end
         end
     end})
-    BlockGroup:AddSlider('BIPT', {Text = 'Punishable Time (Seconds)', Default = 0.5, Min = 0, Max = 2, Rounding = 2, Callback = function(v)
+    BlockGroup:AddSlider('BIPT', {Text = 'Post-Parry Block Time (s)', Default = 0.5, Min = 0, Max = 2, Rounding = 2, Callback = function(v)
         getgenv().ParryConfig.BlockInputPunishableTime = v
         if not isUpdatingUI and Options.BIPTInput then isUpdatingUI = true; Options.BIPTInput:SetValue(tostring(v)); isUpdatingUI = false end
     end})
-    BlockGroup:AddInput('BIPTInput', {Default = '0.5', Text = 'Precise Punishable Time', Placeholder = 'e.g. 0.5', Finished = true, Callback = function(v)
+    BlockGroup:AddInput('BIPTInput', {Default = '0.5', Text = 'Precise Post-Parry Block Time', Placeholder = 'e.g. 0.5', Finished = true, Callback = function(v)
         local num = tonumber(v)
         if num then
             getgenv().ParryConfig.BlockInputPunishableTime = num
@@ -1398,7 +2141,7 @@ local uiSuccess, uiErr = pcall(function()
             getgenv().ParryConfig.BlockInputM1 = false
             getgenv().ParryConfig.BlockInputSkills = false
             getgenv().ParryConfig.BlockInputWeaponSkills = false
-            for _, val in pairs(v) do
+            for val in pairs(v) do
                 if val == 'M1s' then getgenv().ParryConfig.BlockInputM1 = true end
                 if val == 'Skills (2,3,4,5)' then getgenv().ParryConfig.BlockInputSkills = true end
                 if val == 'Weapon Skills (E,R)' then getgenv().ParryConfig.BlockInputWeaponSkills = true end
@@ -1435,13 +2178,15 @@ local uiSuccess, uiErr = pcall(function()
     local FillLabel, CntLabel
     local okLbl1, l1 = pcall(function() return HumanGroup:AddLabel('Roll 0% / Miss 0% / Parry 100%') end)
     if okLbl1 then FillLabel = l1 end
-    local okLbl2, l2 = pcall(function() return HumanGroup:AddLabel('Counter 100% / Miss 0%') end)
+    local okLbl2, l2 = pcall(function() return HumanGroup:AddLabel('Counter 0% / Miss 0%') end)
     if okLbl2 then CntLabel = l2 end
 
     local function UpdateHumanReadout()
         local cfg = getgenv().ParryConfig
         local pr, pm = NormalizePair(cfg.HumanizeRollChance, cfg.HumanizeMissedReactionChance)
         local ch, cm = NormalizePair(cfg.HumanizeCounterChance, cfg.HumanizeMissedCounterChance)
+        -- Counter chances only apply when Auto Counter is on.
+        if not cfg.CounterInsteadOfParry then ch, cm = 0, 0 end
         local parryLeft = 100 - pr - pm
         if parryLeft < 0 then parryLeft = 0 end
         if FillLabel then pcall(function() FillLabel:SetText(string.format('Roll %.0f%% / Miss %.0f%% / Parry %.0f%%', pr, pm, parryLeft)) end) end
@@ -1497,74 +2242,55 @@ local uiSuccess, uiErr = pcall(function()
 
     -- Ping Compensation
     pcall(function() Glob:AddLabel('Ping Compensation') end)
-    Glob:AddToggle('PingComp', {Text = 'Enable Ping Compensation', Default = false, Callback = function(v) getgenv().ParryConfig.PingCompensationEnabled = v end})
-    Glob:AddDropdown('PingCompMode', {Text = 'Compensation Mode', Values = {'Legacy', 'Stable', 'Balanced', 'Peak'}, Default = 'Balanced', Multi = false, Callback = function(v)
-        getgenv().ParryConfig.PingCompensationMode = v
+    Glob:AddToggle('PingComp', {Text = 'Enable Ping Compensation', Default = false, Callback = function(v)
+        getgenv().ParryConfig.PingCompensationEnabled = v
+        RequestPingCompResync()
     end})
-    Glob:AddSlider('PingCompMult', {Text = 'Compensation Multiplier', Default = 1, Min = 0, Max = 2, Rounding = 2, Callback = function(v)
+    Glob:AddDropdown('PingCompMode', {Text = 'Compensation Mode', Values = {'Modern', 'Experimental', 'Legacy'}, Default = 'Modern', Multi = false, Callback = function(v)
+        getgenv().ParryConfig.PingCompensationMode = v
+        RequestPingCompResync()
+    end})
+
+    Glob:AddSlider('PingCompMult', {Text = 'Compensation Strength', Default = 0.5, Min = 0, Max = 2, Rounding = 2, Callback = function(v)
         getgenv().ParryConfig.PingCompensationMultiplier = v
+        RequestPingCompResync()
         if not isUpdatingUI and Options.PingCompMultInput then isUpdatingUI = true; Options.PingCompMultInput:SetValue(tostring(v)); isUpdatingUI = false end
     end})
-    Glob:AddInput('PingCompMultInput', {Default = '1', Text = 'Precise Compensation Multiplier', Placeholder = 'e.g. 0.5 or 1', Finished = true, Callback = function(v)
+    Glob:AddInput('PingCompMultInput', {Default = '0.5', Text = 'Precise Compensation Strength', Placeholder = 'e.g. 0.5', Finished = true, Callback = function(v)
         local num = tonumber(v)
         if num then
             getgenv().ParryConfig.PingCompensationMultiplier = num
+            RequestPingCompResync()
             if not isUpdatingUI and Options.PingCompMult then isUpdatingUI = true; Options.PingCompMult:SetValue(num); isUpdatingUI = false end
         end
     end})
-    Glob:AddSlider('PingCompMax', {Text = 'Max Compensation (seconds)', Default = 0.5, Min = 0, Max = 2, Rounding = 3, Callback = function(v)
-        getgenv().ParryConfig.PingCompensationMax = v
-        if not isUpdatingUI and Options.PingCompMaxInput then isUpdatingUI = true; Options.PingCompMaxInput:SetValue(tostring(v)); isUpdatingUI = false end
-    end})
-    Glob:AddInput('PingCompMaxInput', {Default = '0.5', Text = 'Precise Max Compensation', Placeholder = 'e.g. 0.5', Finished = true, Callback = function(v)
-        local num = tonumber(v)
-        if num then
-            getgenv().ParryConfig.PingCompensationMax = num
-            if not isUpdatingUI and Options.PingCompMax then isUpdatingUI = true; Options.PingCompMax:SetValue(num); isUpdatingUI = false end
-        end
-    end})
 
-    Glob:AddSlider('PingCompBase', {Text = 'Baseline Ping (ms)', Default = 0, Min = 0, Max = 500, Rounding = 0, Callback = function(v)
-        getgenv().ParryConfig.PingCompensationBaseline = v
-        if not isUpdatingUI and Options.PingCompBaseInput then isUpdatingUI = true; Options.PingCompBaseInput:SetValue(tostring(v)); isUpdatingUI = false end
-    end})
-    Glob:AddInput('PingCompBaseInput', {Default = '0', Text = 'Precise Baseline Ping', Placeholder = 'e.g. 60', Finished = true, Callback = function(v)
-        local num = tonumber(v)
-        if num then
-            getgenv().ParryConfig.PingCompensationBaseline = num
-            if not isUpdatingUI and Options.PingCompBase then isUpdatingUI = true; Options.PingCompBase:SetValue(num); isUpdatingUI = false end
-        end
-    end})
-
-    Glob:AddSlider('PingCompLead', {Text = 'Extra Lead (ms)', Default = 0, Min = 0, Max = 200, Rounding = 0, Callback = function(v)
-        getgenv().ParryConfig.PingCompensationExtraLead = v
-    end})
-    Glob:AddSlider('PingCompGuard', {Text = 'Jitter Guard (ms)', Default = 50, Min = 0, Max = 200, Rounding = 0, Callback = function(v)
-        getgenv().ParryConfig.PingCompensationJitterGuard = v
-    end})
-    Glob:AddSlider('LateGrace', {Text = 'Late Reaction Grace (ms)', Default = 100, Min = 0, Max = 300, Rounding = 0, Callback = function(v)
-        getgenv().ParryConfig.LateReactionGrace = v
-    end})
-    Glob:AddToggle('FrameCorr', {Text = 'Frame Overhead Correction', Default = true, Callback = function(v) getgenv().ParryConfig.FrameOverheadCorrection = v end})
-
+    -- Live readout. Two short rows, kept directly under the controls so the
+    -- text cannot run past the bottom of the window.
     local PingReadoutA, PingReadoutB
-    local okA, la = pcall(function() return Glob:AddLabel('Ping: -- ms | Jitter: -- ms') end)
+    local okA, la = pcall(function() return Glob:AddLabel('Ping: -- ms | Lead: -- ms') end)
     if okA then PingReadoutA = la end
-    local okB, lb = pcall(function() return Glob:AddLabel('Comp: -- ms | Frame: -- ms') end)
+    local okB, lb = pcall(function() return Glob:AddLabel('Mode: --') end)
     if okB then PingReadoutB = lb end
     task.spawn(function()
         while true do
             task.wait(0.5)
             local compMs = GetPingCompensation() * 1000
-            local frameMs = GetFrameCorrection() * 1000
+            local mode = GetCompMode()
             if PingReadoutA then
                 pcall(function()
-                    PingReadoutA:SetText(string.format('Ping: %.0f ms | Jitter: %.0f ms', CachedPingMs, PingJitter))
+                    PingReadoutA:SetText(string.format('Ping: %.0f ms | Lead: %.0f ms', CachedPingMs, compMs))
                 end)
             end
             if PingReadoutB then
                 pcall(function()
-                    PingReadoutB:SetText(string.format('Comp: %.0f ms | Frame: %.0f ms', compMs, frameMs))
+                    if mode == 'Experimental' then
+                        PingReadoutB:SetText(string.format('Exp  P %d | N %d | M %d  Auto %+.0f ms',
+                            AutoPerfect, AutoParry, AutoMiss, AutoLeadMs))
+                    else
+                        PingReadoutB:SetText(string.format('%s  |  Jitter %.0f ms | Frame %.0f ms',
+                            mode, PingJitterStable, GetFrameCorrection() * 1000))
+                    end
                 end)
             end
         end
@@ -1574,7 +2300,10 @@ local uiSuccess, uiErr = pcall(function()
     Glob:AddInput('TargetName', {Default = '', Text = 'Target Player Name (exact)', Placeholder = 'e.g. Player1', Finished = true, Callback = function(v) getgenv().ParryConfig.TargetPlayerName = v end})
 
     local Cntr = Tabs.Combat:AddRightGroupbox('Counters')
-    Cntr:AddToggle('CIP', {Text = 'Auto Counter', Default = false, Callback = function(v) getgenv().ParryConfig.CounterInsteadOfParry = v end})
+    Cntr:AddToggle('AUTOC', {Text = 'Auto Counter', Default = false, Callback = function(v)
+        getgenv().ParryConfig.CounterInsteadOfParry = v
+        UpdateHumanReadout()
+    end})
     Cntr:AddSlider('ACTHB', {Text = 'Auto Counter Hitbox Multiplier', Default = 0.75, Min = 0.1, Max = 5, Rounding = 2, Callback = function(v)
         getgenv().ParryConfig.AutoCounterHitboxMultiplier = v
         if not isUpdatingUI and Options.ACTHBInput then isUpdatingUI = true; Options.ACTHBInput:SetValue(tostring(v)); isUpdatingUI = false end
@@ -1588,7 +2317,6 @@ local uiSuccess, uiErr = pcall(function()
     end})
     Cntr:AddSlider('HCOUNTER', {Text = 'Counter Chance (%)', Default = 100, Min = 0, Max = 100, Rounding = 0, Callback = function(v) getgenv().ParryConfig.HumanizeCounterChance = v; UpdateHumanReadout() end})
     Cntr:AddSlider('HMISSCOUNTER', {Text = 'Missed Counter Chance (%)', Default = 0, Min = 0, Max = 100, Rounding = 0, Callback = function(v) getgenv().ParryConfig.HumanizeMissedCounterChance = v; UpdateHumanReadout() end})
-    Cntr:AddToggle('CAF', {Text = 'Counter Fallback', Default = false, Callback = function(v) getgenv().ParryConfig.CounterAsFallback = v end})
     Cntr:AddSlider('CDO', {Text = 'Counter Delay Offset', Default = -0.1, Min = -1, Max = 1, Rounding = 3, Callback = function(v) 
         getgenv().ParryConfig.CounterDelayOffset = v 
         if not isUpdatingUI and Options.CDOInput then isUpdatingUI = true; Options.CDOInput:SetValue(tostring(v)); isUpdatingUI = false end
@@ -1699,7 +2427,9 @@ local uiSuccess, uiErr = pcall(function()
         if originalSaveName ~= "" and originalSaveName ~= saveName then DeleteTimingFile(originalSaveName) end
 
         local hb = {
-            Size = currentHitbox.Size, Shape = currentHitbox.Shape,
+            Size = currentHitbox.Size,
+            SizeX = currentHitbox.SizeX, SizeY = currentHitbox.SizeY, SizeZ = currentHitbox.SizeZ,
+            Shape = currentHitbox.Shape,
             ColorR = currentHitbox.ColorR, ColorG = currentHitbox.ColorG, ColorB = currentHitbox.ColorB,
             Transparency = currentHitbox.Transparency
         }
@@ -1741,8 +2471,7 @@ local uiSuccess, uiErr = pcall(function()
         saveName = typed; Library:Notify("Timing name set to '" .. saveName .. "'. Now press 'Save Timing to File'.", 3)
     end)
 
-    BRight1:AddDropdown('ActionType', {Values = {'Parry', 'Roll'}, Default = 'Parry', Text = 'Point Action', Callback = function(v) selAction = v end})
-    BRight1:AddSlider('ParryDelaySec', {Text = 'Point Trigger Delay (Seconds)', Default = 0.15, Min = 0, Max = 5, Rounding = 3, Callback = function(v)
+    BRight1:AddDropdown('ActionType', {Values = {'Parry', 'Roll'}, Default = 'Parry', Text = 'Point Action', Callback = function(v) selAction = v end})    BRight1:AddSlider('ParryDelaySec', {Text = 'Point Trigger Delay (Seconds)', Default = 0.15, Min = 0, Max = 5, Rounding = 3, Callback = function(v)
         timingInput = v
         if not isUpdatingTimingUI and Options.ParryDelayInput then isUpdatingTimingUI = true; Options.ParryDelayInput:SetValue(tostring(v)); isUpdatingTimingUI = false end
     end})
@@ -1776,7 +2505,9 @@ local uiSuccess, uiErr = pcall(function()
     BRight1:AddButton('New Point', function()
         local newName = GetNextPointName()
         local defaultDelay = timingInput or 0 -- Use the current precise delay
-        table.insert(currentPoints, {Name = newName, Action = "Parry", Delay = defaultDelay})
+        table.insert(currentPoints, {
+            Id = MakePointId(), Name = newName, Action = "Parry", Delay = defaultDelay
+        })
         RefreshPointsDropdown(newName)
         getgenv().ParryConfig.SelectedPointName = newName
         
@@ -1834,13 +2565,15 @@ local uiSuccess, uiErr = pcall(function()
     local BRight2 = Tabs.Builder:AddRightGroupbox('Hitbox Editor (Per-Animation)')
     BRight2:AddDropdown('HitboxShape', {Values = {'Cube', 'Sphere'}, Default = 'Cube', Text = 'Hitbox Shape', Callback = function(v) if VALID_SHAPES[v] then currentHitbox.Shape = v end end})
     BRight2:AddSlider('HitboxSize', {Text = 'Hitbox Size', Default = 25, Min = 0.1, Max = 100, Rounding = 2, Callback = function(v) 
-        currentHitbox.Size = v 
+        currentHitbox.Size = v
+        currentHitbox.SizeX, currentHitbox.SizeY, currentHitbox.SizeZ = v, v, v
         if not isUpdatingUI and Options.HitboxSizeInput then isUpdatingUI = true; Options.HitboxSizeInput:SetValue(tostring(v)); isUpdatingUI = false end
     end})
     BRight2:AddInput('HitboxSizeInput', {Default = '25', Text = 'Precise Hitbox Size', Placeholder = 'e.g. 30', Finished = true, Callback = function(v)
         local num = tonumber(v)
         if num then
             currentHitbox.Size = num
+            currentHitbox.SizeX, currentHitbox.SizeY, currentHitbox.SizeZ = num, num, num
             if not isUpdatingUI and Options.HitboxSize then isUpdatingUI = true; Options.HitboxSize:SetValue(num); isUpdatingUI = false end
         end
     end})
@@ -1860,6 +2593,9 @@ local uiSuccess, uiErr = pcall(function()
     SaveManager:IgnoreThemeSettings()
     SaveManager:SetIgnoreIndexes({})
     SaveManager:SetFolder("Evtariware/Configs")
+
+    -- Ping compensation controls live in Combat only.
+
     SaveManager:BuildConfigSection(Tabs.Settings)
     ThemeManager:ApplyToTab(Tabs.Settings)
 
