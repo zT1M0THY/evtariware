@@ -37,6 +37,11 @@ getgenv().ParryConfig = {
     LimitMaxDistance = false,
     OnlyTargetPlayer = false,
     TargetPlayerName = "",
+    OnlyClosestPlayer = false,
+    TargetHoverEnabled = false,
+    TargetHoverKey = "",
+    WebhookNotifyEnabled = false,
+    WebhookUrl = "",
     -- Active rungs after parry, fixed priority: parry > counter > roll > block.
     -- Parry is always first; the dropdown only chooses which fallbacks follow.
     DefenseFallback = {Counter = false, Roll = true, Block = true},
@@ -60,7 +65,7 @@ getgenv().ParryConfig = {
     HumanizeRollChance = 0,
     HumanizeMissedReactionChance = 0,
     HumanizeReactToFeintChance = 0,
-    HumanizeReactionJitter = 0,
+    HumanizeNormalParryChance = 0,
     HumanizeCounterChance = 100,
     HumanizeMissedCounterChance = 0,
     TrueDodgeEnabled = false,
@@ -116,6 +121,27 @@ local AnimDD, TimingsDD, LoadedDD, BLDropdown, PointsDD
 local function GetCleanAnimId(id)
     if not id then return "" end
     return tostring(id):match("%d+") or tostring(id)
+end
+
+-- Key names are compared case-insensitively so a textbox entry of "f" matches
+-- the key "F", and "keyf" or "F" both resolve to the same key.
+local function NormalizeKeyName(name)
+    local s = tostring(name or "")
+    if s == "" then return "" end
+
+    local upper = s:upper()
+    if Enum.KeyCode[upper] then return Enum.KeyCode[upper].Name end
+    if upper:sub(1, 3) == "KEY" then
+        local rest = upper:sub(4)
+        if Enum.KeyCode[rest] then return Enum.KeyCode[rest].Name end
+    end
+    return upper
+end
+
+local function KeyNamesMatch(a, b)
+    local na = NormalizeKeyName(a)
+    local nb = NormalizeKeyName(b)
+    return na ~= "" and na == nb
 end
 
 local function IsOpponentBehind(enemyChar)
@@ -685,11 +711,36 @@ UserInputService.InputBegan:Connect(function(input, gameProcessed)
         keyToPress = Options.TrueDodgeKey.Value
     end
     
-    if keyToPress and input.KeyCode.Name == keyToPress then
+    if keyToPress and KeyNamesMatch(input.KeyCode.Name, keyToPress) then
         FireDash()
         PlayTrueDodgeAnimation()
     end
 end)
+
+-- ==========================================
+-- WEBHOOK NOTIFY
+-- ==========================================
+local function SendWebhook(text)
+    local cfg = getgenv().ParryConfig
+    if not cfg or not cfg.WebhookNotifyEnabled then return end
+
+    local url = tostring(cfg.WebhookUrl or "")
+    if url == "" then return end
+
+    local http = (syn and syn.request) or (http and http.request) or http_request or request
+    if not http then return end
+
+    task.spawn(function()
+        pcall(function()
+            http({
+                Url = url,
+                Method = "POST",
+                Headers = {["Content-Type"] = "application/json"},
+                Body = HttpService:JSONEncode({content = text})
+            })
+        end)
+    end)
+end
 
 -- ==========================================
 -- AUTO DEFENSE KEYBIND
@@ -716,7 +767,7 @@ UserInputService.InputBegan:Connect(function(input, gameProcessed)
         return
     end
 
-    if pressedName ~= keyName then return end
+    if not KeyNamesMatch(pressedName, keyName) then return end
 
     local cfg = getgenv().ParryConfig
     if not cfg then return end
@@ -732,6 +783,80 @@ UserInputService.InputBegan:Connect(function(input, gameProcessed)
             Library:Notify('Auto Defense ' .. (cfg.Enabled and 'ON' or 'OFF'), 2)
         end
     end)
+
+    SendWebhook(cfg.Enabled and 'Defense: Enabled' or 'Defense: Disabled')
+end)
+
+-- ==========================================
+-- TARGET HOVER
+-- ==========================================
+local function FindPlayerUnderCursor()
+    local camera = workspace.CurrentCamera
+    local char = LocalPlayer.Character
+    if not camera or not char then return nil end
+
+    local loc = UserInputService:GetMouseLocation()
+    local ray = camera:ScreenPointToRay(loc.X, loc.Y)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {char}
+    local hit = workspace:Raycast(ray.Origin, ray.Direction * 1000, params)
+    if not hit then return nil end
+
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and p.Character and hit.Instance:IsDescendantOf(p.Character) then
+            return p
+        end
+    end
+    return nil
+end
+
+local function ApplyTargetPlayer(name)
+    local cfg = getgenv().ParryConfig
+    if not cfg then return end
+
+    cfg.TargetPlayerName = name or ""
+    cfg.OnlyTargetPlayer = true
+
+    pcall(function()
+        if Options.OnlyTarget then Options.OnlyTarget:SetValue(true) end
+        local dd = Options.TargetPlayer
+        if dd then
+            local names = {}
+            for _, p in ipairs(Players:GetPlayers()) do
+                if p ~= LocalPlayer then table.insert(names, p.Name) end
+            end
+            table.sort(names)
+            if #names == 0 then table.insert(names, "None") end
+            dd:SetValues(names)
+            if name and name ~= "" then dd:SetValue(name) end
+        end
+    end)
+end
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed then return end
+
+    local cfg = getgenv().ParryConfig
+    if not cfg or not cfg.TargetHoverEnabled then return end
+
+    local pressed
+    if input.UserInputType == Enum.UserInputType.Keyboard then
+        pressed = input.KeyCode.Name
+    elseif input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.MouseButton2 then
+        pressed = input.UserInputType.Name
+    else
+        return
+    end
+
+    if not KeyNamesMatch(pressed, cfg.TargetHoverKey) then return end
+
+    local p = FindPlayerUnderCursor()
+    if not p then return end
+
+    ApplyTargetPlayer(p.Name)
+    pcall(function() Library:Notify('Targeting ' .. p.Name, 2) end)
 end)
 
 -- ==========================================
@@ -1699,6 +1824,31 @@ local function OnAnimationPlayed(humanoid, track)
             if wanted == "" or char.Name ~= wanted then return end
         end
 
+        -- Only react to whichever player is nearest to you right now.
+        if getgenv().ParryConfig.OnlyClosestPlayer then
+            local myChar = LocalPlayer.Character
+            local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
+            local enemyHrp = char:FindFirstChild("HumanoidRootPart")
+            if myHrp and enemyHrp then
+                local closest, best = nil, math.huge
+                for _, p in ipairs(Players:GetPlayers()) do
+                    if p ~= LocalPlayer then
+                        local c = p.Character
+                        local hrp = c and c:FindFirstChild("HumanoidRootPart")
+                        local hum = c and c:FindFirstChildOfClass("Humanoid")
+                        if hrp and hum and hum.Health > 0 then
+                            local d = (hrp.Position - myHrp.Position).Magnitude
+                            if d < best then
+                                best = d
+                                closest = c
+                            end
+                        end
+                    end
+                end
+                if closest and char ~= closest then return end
+            end
+        end
+
         local profile = getgenv().ParryConfig.Profiles[cleanId]
         if not (profile and profile.Enabled) then return end
 
@@ -1783,10 +1933,13 @@ local function OnAnimationPlayed(humanoid, track)
                 delay = delay - GetFrameCorrection()
                 if delay < 0 then delay = 0 end
 
-                if getgenv().ParryConfig.HumanizationEnabled then
-                    local jitter = math.floor(tonumber(getgenv().ParryConfig.HumanizeReactionJitter) or 0)
-                    if jitter > 0 then
-                        delay = delay + (math.random(-jitter, jitter) / 1000)
+                -- Normal Parry Chance: occasionally press early on purpose so
+                -- the hit lands outside the perfect window and registers as a
+                -- normal parry.
+                if getgenv().ParryConfig.HumanizationEnabled and not willBeCounter and not willBeRoll then
+                    local normalChance = ClampPercent(getgenv().ParryConfig.HumanizeNormalParryChance or 0)
+                    if normalChance > 0 and math.random() * 100 < normalChance then
+                        delay = delay - 0.08
                         if delay < 0 then delay = 0 end
                     end
                 end
@@ -2079,6 +2232,8 @@ local uiSuccess, uiErr = pcall(function()
         end
     })
     Assist:AddToggle('ADNotify', {Text = 'Keybind Notification', Default = true, Callback = function(v) getgenv().ParryConfig.AutoDefenseKeyNotify = v end})
+    Assist:AddToggle('ADWebhook', {Text = 'Webhook Notification', Default = false, Callback = function(v) getgenv().ParryConfig.WebhookNotifyEnabled = v end})
+    Assist:AddInput('ADWebhookUrl', {Default = '', Text = 'Webhook URL', Placeholder = 'https://discord.com/api/webhooks/...', Finished = true, Callback = function(v) getgenv().ParryConfig.WebhookUrl = v end})
 
     Assist:AddSlider('RDO', {Text = 'Roll Delay Offset', Default = 0, Min = -1, Max = 1, Rounding = 3, Callback = function(v)
         getgenv().ParryConfig.RollDelayOffset = v
@@ -2196,7 +2351,7 @@ local uiSuccess, uiErr = pcall(function()
     HumanGroup:AddSlider('HROLL', {Text = 'Roll Instead of Parry %', Default = 0, Min = 0, Max = 100, Rounding = 0, Callback = function(v) getgenv().ParryConfig.HumanizeRollChance = v; UpdateHumanReadout() end})
     HumanGroup:AddSlider('HMISS', {Text = 'Missed Reaction %', Default = 0, Min = 0, Max = 100, Rounding = 0, Callback = function(v) getgenv().ParryConfig.HumanizeMissedReactionChance = v; UpdateHumanReadout() end})
     HumanGroup:AddSlider('HFEINT', {Text = 'React to Feint %', Default = 0, Min = 0, Max = 100, Rounding = 0, Callback = function(v) getgenv().ParryConfig.HumanizeReactToFeintChance = v end})
-    HumanGroup:AddSlider('HJITTER', {Text = 'Reaction Jitter ms', Default = 0, Min = 0, Max = 200, Rounding = 0, Callback = function(v) getgenv().ParryConfig.HumanizeReactionJitter = v end})
+    HumanGroup:AddSlider('HNORM', {Text = 'Normal Parry Chance %', Default = 0, Min = 0, Max = 100, Rounding = 0, Callback = function(v) getgenv().ParryConfig.HumanizeNormalParryChance = v end})
 
     local Glob = Tabs.Combat:AddRightGroupbox('Global Parameters')
     Glob:AddSlider('GD', {Text = 'Global Delay Offset', Default = 0, Min = -100, Max = 100, Rounding = 0, Callback = function(v) 
@@ -2296,8 +2451,47 @@ local uiSuccess, uiErr = pcall(function()
         end
     end)
 
+    local function GetTargetPlayerNames()
+        local list = {}
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= LocalPlayer then table.insert(list, p.Name) end
+        end
+        table.sort(list)
+        if #list == 0 then table.insert(list, "None") end
+        return list
+    end
+
     Glob:AddToggle('OnlyTarget', {Text = 'Only Parry Specific Player', Default = false, Callback = function(v) getgenv().ParryConfig.OnlyTargetPlayer = v end})
-    Glob:AddInput('TargetName', {Default = '', Text = 'Target Player Name (exact)', Placeholder = 'e.g. Player1', Finished = true, Callback = function(v) getgenv().ParryConfig.TargetPlayerName = v end})
+
+    local targetNames = GetTargetPlayerNames()
+    local TargetPlayerDropdown
+    local okTP, tp = pcall(function()
+        return Glob:AddDropdown('TargetPlayer', {
+            Values = targetNames,
+            Default = targetNames[1],
+            Multi = false,
+            Text = 'Target Player',
+            Callback = function(v)
+                getgenv().ParryConfig.TargetPlayerName = (v == 'None') and '' or tostring(v)
+            end
+        })
+    end)
+    if okTP then TargetPlayerDropdown = tp end
+
+    Glob:AddButton('Refresh Player List', function()
+        local names = GetTargetPlayerNames()
+        if TargetPlayerDropdown then
+            pcall(function()
+                TargetPlayerDropdown:SetValues(names)
+                TargetPlayerDropdown:SetValue(names[1])
+            end)
+        end
+    end)
+
+    Glob:AddToggle('TargetHoverToggle', {Text = 'Target Hovered Player', Default = false, Callback = function(v) getgenv().ParryConfig.TargetHoverEnabled = v end})
+    Glob:AddInput('TargetHoverKey', {Default = '', Text = 'Target Hover Key', Placeholder = 'e.g. H', Finished = true, Callback = function(v) getgenv().ParryConfig.TargetHoverKey = v end})
+
+    Glob:AddToggle('ClosestOnly', {Text = 'Only React To Closest Player', Default = false, Callback = function(v) getgenv().ParryConfig.OnlyClosestPlayer = v end})
 
     local Cntr = Tabs.Combat:AddRightGroupbox('Counters')
     Cntr:AddToggle('AUTOC', {Text = 'Auto Counter', Default = false, Callback = function(v)
@@ -2617,7 +2811,7 @@ local uiSuccess, uiErr = pcall(function()
         UserInputService.InputBegan:Connect(function(input, gpe)
             if gpe then return end
             local currentKey = Options.MenuKeybindFallback and Options.MenuKeybindFallback.Value or "RightShift"
-            if input.KeyCode.Name == currentKey then Library:Toggle() end
+            if KeyNamesMatch(input.KeyCode.Name, currentKey) then Library:Toggle() end
         end)
     end
 
